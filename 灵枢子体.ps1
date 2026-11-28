@@ -33,11 +33,49 @@ $cfg = Get-Content -LiteralPath $CfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $srv  = [string]$cfg.host
 $prt  = [int]$cfg.port
 $tok  = [string]$cfg.token
+$user = [string]$cfg.username
+$pass = [string]$cfg.password
 $who  = if ($cfg.name) { [string]$cfg.name } else { $env:COMPUTERNAME }
 if (-not $prt) { $prt = 54505 }
 if (-not $srv) { $srv = '127.0.0.1' }
 $Base = "http://${srv}:${prt}"
 $Hdr  = @{ 'x-dsh-token' = $tok }
+
+# ---------- 账号密码登录：拿令牌；令牌失效时自动重登 ----------
+function 保存配置 {
+    try { ($cfg | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $CfgPath -Encoding UTF8 } catch { }
+}
+function 登录 {
+    if (-not $user -or -not $pass) {
+        Say "配置里没有账号密码：先跑一次 接入自检.ps1 注册/登录"
+        return $false
+    }
+    $bodyObj = @{ username = $user; password = $pass; nickname = $who }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($bodyObj | ConvertTo-Json -Compress))
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("$Base/access/login")
+        $req.Method = 'POST'
+        $req.ContentType = 'application/json; charset=utf-8'
+        $req.Timeout = 20000
+        $rs = $req.GetRequestStream(); $rs.Write($bytes, 0, $bytes.Length); $rs.Close()
+        $resp = $req.GetResponse()
+        $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $jr = ($sr.ReadToEnd() | ConvertFrom-Json); $sr.Close(); $resp.Close()
+        if ($jr.ok -and $jr.token) {
+        $script:tok = [string]$jr.token
+            $script:Hdr = @{ 'x-dsh-token' = $script:tok }
+            $cfg.token = $script:tok
+            保存配置
+            return $true
+        }
+        Say ("登录失败：" + $(if ($jr.err) { $jr.err } else { '无响应' }))
+    } catch {
+        Say ("登录连不上：" + $_.Exception.Message)
+    }
+    return $false
+}
+# 启动时若没令牌，先登录一次
+if (-not $tok) { [void](登录) }
 
 New-Item -ItemType Directory -Force -Path $Docs | Out-Null
 
@@ -47,11 +85,14 @@ function 写json($p, $o) {
 }
 
 function 取($url) {
-    # 主人那边有频控：失败就退避重试，别把同步断在半路
+    # 主人那边有频控：失败就退避重试；令牌失效（401/403）重登一次再试
     for ($i = 0; $i -lt 4; $i++) {
         try {
             return Invoke-RestMethod -Uri $url -Headers $Hdr -TimeoutSec 40 -ErrorAction Stop
         } catch {
+            $code = 0
+            try { $code = [int]$_.Exception.Response.StatusCode.value__ } catch { }
+            if (($code -eq 401 -or $code -eq 403) -and $i -eq 0) { [void](登录) }
             Start-Sleep -Milliseconds (600 * ($i + 1))
         }
     }
@@ -61,7 +102,7 @@ function 取($url) {
 # ---------- 同步：只拉普通资料里的文本 ----------
 function 同步 {
     if (-not $tok) {
-        Say "还没有令牌：先跑一次 接入自检.ps1 申请，等主人批准"
+        Say "还没有登录：先跑一次 接入自检.ps1 注册/登录"
         return 0
     }
     $items = @()

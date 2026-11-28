@@ -41,13 +41,41 @@ if (-not (Test-Path -LiteralPath $CfgPath)) {
 $cfg = Get-Content -LiteralPath $CfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $Base = 'http://{0}:{1}' -f $cfg.host, $cfg.port
 $Token = $cfg.token
+$账号 = $cfg.username
+$密码 = $cfg.password
 $本机名 = if ($cfg.name) { $cfg.name } else { $env:COMPUTERNAME }
 
+# 令牌不在时，用账号密码登录换新令牌
+function 刷新令牌 {
+    if ($Token) { return $true }
+    if (-not $账号 -or -not $密码) { return $false }
+    try {
+        $lb = [System.Text.Encoding]::UTF8.GetBytes((@{ username=$账号; password=$密码; nickname=$本机名 } | ConvertTo-Json -Compress))
+        $req = [System.Net.HttpWebRequest]::Create("$Base/access/login")
+        $req.Method='POST'; $req.ContentType='application/json; charset=utf-8'; $req.Timeout=20000
+        $rs=$req.GetRequestStream(); $rs.Write($lb,0,$lb.Length); $rs.Close()
+        $rp=$req.GetResponse(); $sr=New-Object System.IO.StreamReader($rp.GetResponseStream(),[System.Text.Encoding]::UTF8)
+        $jr=($sr.ReadToEnd()|ConvertFrom-Json); $sr.Close(); $rp.Close()
+        if ($jr.ok -and $jr.token) { $script:Token=[string]$jr.token; $cfg.token=$script:Token; ($cfg|ConvertTo-Json -Depth 6)|Set-Content -LiteralPath $CfgPath -Encoding UTF8; return $true }
+    } catch { }
+    return $false
+}
+
 function 调接口($path, $method = 'GET', $body = $null) {
+    if (-not $Token) { [void](刷新令牌) }
     $h = @{ 'x-dsh-token' = $Token }
     $p = @{ Uri = ($Base + $path); Method = $method; Headers = $h; TimeoutSec = 10; ErrorAction = 'Stop' }
     if ($body) { $p['Body'] = ([System.Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress))) }
-    try { return Invoke-RestMethod @p } catch { return $null }
+    try { return Invoke-RestMethod @p } catch {
+        # 401/403 令牌失效：重登一次再试
+        try { $code = [int]$_.Exception.Response.StatusCode.value__ } catch { $code = 0 }
+        if (($code -eq 401 -or $code -eq 403) -and (刷新令牌)) {
+            $h = @{ 'x-dsh-token' = $Token }
+            $p['Headers'] = $h
+            try { return Invoke-RestMethod @p } catch { return $null }
+        }
+        return $null
+    }
 }
 
 # ---------- 状态 ----------

@@ -32,9 +32,28 @@ $cfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $srvHost = if ($cfg.host) { [string]$cfg.host } else { '127.0.0.1' }
 $port    = if ($cfg.port) { [int]$cfg.port } else { 54505 }
 $token   = [string]$cfg.token
+$user    = [string]$cfg.username
+$pass    = [string]$cfg.password
 $who     = [string]$cfg.name
 if (-not $who) { $who = '外部电脑' }
 $base = "http://${srvHost}:${port}"
+
+# 令牌不在或失效时，用账号密码登录换新令牌
+if (-not $token -and $user -and $pass) {
+    try {
+        $lb = [System.Text.Encoding]::UTF8.GetBytes((@{ username=$user; password=$pass; nickname=$who } | ConvertTo-Json -Compress))
+        $req = [System.Net.HttpWebRequest]::Create("$base/access/login")
+        $req.Method='POST'; $req.ContentType='application/json; charset=utf-8'; $req.Timeout=20000
+        $rs=$req.GetRequestStream(); $rs.Write($lb,0,$lb.Length); $rs.Close()
+        $rp=$req.GetResponse(); $sr=New-Object System.IO.StreamReader($rp.GetResponseStream(),[System.Text.Encoding]::UTF8)
+        $jr=($sr.ReadToEnd()|ConvertFrom-Json); $sr.Close(); $rp.Close()
+        if ($jr.ok -and $jr.token) { $token=[string]$jr.token; $cfg.token=$token; ($cfg|ConvertTo-Json -Depth 6)|Set-Content -LiteralPath $cfgPath -Encoding UTF8 }
+    } catch { }
+}
+if (-not $token) {
+    Write-Host "没有有效令牌：先跑一次 接入自检.ps1 登录" -ForegroundColor Red
+    exit 2
+}
 
 # ---------- 取内容 ----------
 $text = $文本

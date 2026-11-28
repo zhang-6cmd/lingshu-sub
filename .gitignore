@@ -8,6 +8,7 @@ _守护状态.json
 我的建议.jsonl
 
 # 备份与临时
+_archive/
 *.bak
 *.bak-*
 *.broken-*
